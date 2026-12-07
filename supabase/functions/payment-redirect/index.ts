@@ -3,18 +3,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 
 const APP_SCHEME = "carwashapp";
 
-// MAHALAGA: HUWAG magbalik ng HTML page dito. Pinipilit ng Supabase Edge
-// gateway na `Content-Type: text/plain` + `Content-Security-Policy:
-// default-src 'none'; sandbox` ang lahat ng HTML na galing sa default na
-// *.supabase.co/functions/v1/* domain (anti-phishing policy nila). Ang
-// resulta: raw source ang nakikita ng user at blocked ang inline <script>,
-// kaya hindi kailanman tatakbo ang redirect. Sa halip, isang 302 na lang
-// diretso sa deep link -- ito ang hinahanap ng Chrome Custom Tab ng
-// WebBrowser.openAuthSessionAsync at ng in-app browser ng GCash.
-// Where PayMongo may send the customer back to: the app (deep links) or the
-// I-CarWash WEBSITE. Only our own site is allowed (no open redirect):
-// localhost for development, the project's Vercel URLs, and any extra origin
-// listed in the WEB_RETURN_ORIGINS secret (comma-separated, e.g. a custom domain).
+
 function isAllowedReturnUrl(url: string): boolean {
   if (/^(exp|exps|carwashapp|icarwash):\/\//.test(url)) return true;
   if (/^http:\/\/localhost(:\d+)?\//.test(url)) return true;
