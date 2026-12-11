@@ -90,10 +90,15 @@ Never add keys to `bay_state` (that would change bay_status.json).
   `walkin_transactions.id` (walk-in) or the reservation id (reserved).
 * After a crash/power loss, visits left open are closed on the next start
   using their last-seen time.
+* "Bay empty" / "track lost" always needs 3 consecutive processed frames
+  without the vehicle (`DETECTION_LOG_MIN_MISSED_FRAMES`), not only elapsed
+  time. A slow frame (YOLO warm-up, the loop blocked while saving a walk-in)
+  is NOT treated as the car leaving — otherwise the 8 s dwell restarts and the
+  walk-in link is lost (bug found with Test2.mp4, fixed 2026-12-11).
 
 ### live_detections — ONE row per tracked vehicle
 * `Entered Bay` (written at ENTRY) or `Passed By` (written when the track is
-  lost for 2 s). Flickers < 3 detections and "shadow" boxes (open door,
+  lost: missed in 3 consecutive processed frames AND for 2 s). Flickers < 3 detections and "shadow" boxes (open door,
   double box on the same car) are not counted as vehicles.
 
 ### Labels (English, exact)
@@ -115,6 +120,8 @@ BAY_LOG_ENTRY_SECONDS=8
 BAY_LOG_EXIT_SECONDS=5
 DETECTION_LOG_DB=/home/<user>/carwash-backend/detection_logs.db
 DETECTION_LOG_SYNC_SECONDS=5
+DETECTION_LOG_MIN_MISSED_FRAMES=3
+DETECTION_LOG_CLOCK=video   # video files only: "wall" = real time (demo)
 ```
 
 ## 5. API (read local SQLite; work without internet)
@@ -166,6 +173,15 @@ add &format=csv to download CSV; dates: YYYY-MM-DD or ISO datetime
   `test_runs/<time>/result.json` + `observations.json`.
 * Note: the Pi model (`best_ncnn_model`, imgsz 320) detects nothing in the
   repo's sample videos (`assets/videos/*.mp4`); use real CCTV recordings.
+
+## 7b. Live simulation on the PC (backend/run-cv-demo.ps1)
+`powershell -ExecutionPolicy Bypass -File .\backend\run-cv-demo.ps1` (default
+video Test2.mp4) runs the full backend on a looping video: walk-ins appear in
+the staff app, logs appear in Detection Logs (Source: Test video) 8 real
+seconds after a car is seen (`DETECTION_LOG_CLOCK=wall`), `/demo/leave?bay=Bay 1`
+makes the car "leave" (EXIT after 5 s). Ctrl+C deletes the demo walk-ins.
+It writes to the live Supabase (bays, heartbeat) — don't run it while the Pi
+is serving an open shop.
 
 ## 8. Verified on the PC (2026-12-11, TestType.mp4, yolov8m 640, CPU)
 * bay_status.json: identical keys and identical transitions vs. the previous

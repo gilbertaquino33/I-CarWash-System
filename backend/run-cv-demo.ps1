@@ -30,6 +30,11 @@ if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyCon
 #   http://localhost:8001/demo/back?bay=Bay 1    (car comes back)
 $env:CV_DEMO_MODE = "1"
 
+# Detection logs behave like the live CCTV: a car is logged (ENTRY) after
+# 8 real seconds in a bay, and EXIT 5 s after /demo/leave. They are saved
+# with source = TEST VIDEO (admin Detection Logs -> Source: Test video).
+$env:DETECTION_LOG_CLOCK = "wall"
+
 # Leftovers from a demo whose window was closed? Clean them first.
 & $Python $Helper cleanup
 & $Python $Helper mark

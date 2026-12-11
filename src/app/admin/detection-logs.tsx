@@ -13,6 +13,8 @@ import {
   View,
 } from 'react-native';
 
+import { isCancelled, isPaid } from '../../lib/earnings';
+import { collectedAmount } from '../../lib/pricing';
 import { supabase } from '../../lib/supabase';
 
 // ---------------------------------------------------------------------------
@@ -48,10 +50,102 @@ const NAVY = '#1A1D21';
 const BLUE = '#2563EB';
 const GREEN = '#16A34A';
 const AMBER = '#B7791F';
+const RED = '#DC2626';
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const PAGE_LIMIT = 500;
 const COLUMNS =
   'id, timestamp, exit_timestamp, duration_seconds, vehicle_type, bay, status, confidence, track_id, source, reservation_id, match_status, transaction_id';
+
+// ---------------------------------------------------------------------------
+// Payment of the car in a log: read from its reservation (reserved customer
+// or walk-in -- both live in `reservation`). Same rule as every earnings
+// report (src/lib/earnings.ts + collectedAmount): money counts only when PAID
+// and not cancelled; a Premium upgrade not yet collected is not counted.
+// ---------------------------------------------------------------------------
+
+type PaymentRecord = {
+  price: number | string | null;
+  status?: string | null;
+  payment_status?: string | null;
+  payment_method?: string | null;
+  addon_amount?: number | string | null;
+  addon_paid_at?: string | null;
+  voucher_applied?: number | string | null;
+};
+
+type PaymentInfo =
+  | { kind: 'paid'; amount: number; method: string | null; credit: number; pendingAddon: number; price: number }
+  | { kind: 'unpaid'; amount: number; price: number }
+  | { kind: 'cancelled'; price: number }
+  | { kind: 'none' };
+
+const PAY_COLUMNS_FULL = 'id, price, status, payment_status, payment_method, addon_amount, addon_paid_at, voucher_applied';
+const PAY_COLUMNS_BASE = 'id, price, status, payment_status, payment_method';
+
+function toNum(v: unknown): number {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function paymentOf(r: PaymentRecord | null | undefined, walkinPrice?: number | string | null): PaymentInfo {
+  if (!r) return { kind: 'none' };
+  // Walk-in price normally lives on the reservation too; fall back to the
+  // synced walkin_transactions copy if it's missing there.
+  const price = toNum(r.price) > 0 ? toNum(r.price) : toNum(walkinPrice);
+  if (isCancelled(r.status)) return { kind: 'cancelled', price };
+  if (isPaid(r.payment_status)) {
+    const addon = toNum(r.addon_amount);
+    const pendingAddon = addon > 0 && !r.addon_paid_at ? addon : 0;
+    return {
+      kind: 'paid',
+      amount: collectedAmount({ price, addon_amount: r.addon_amount, addon_paid_at: r.addon_paid_at }),
+      method: r.payment_method ?? null,
+      credit: Math.min(toNum(r.voucher_applied), price),
+      pendingAddon,
+      price,
+    };
+  }
+  if (price > 0) return { kind: 'unpaid', amount: price, price };
+  return { kind: 'none' };
+}
+
+function fmtPeso(n: number) {
+  return `₱${n.toLocaleString('en-PH', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+}
+
+// Payments for many logs at once (200 ids per request). Errors leave the
+// map empty for those ids -- the list still shows, just without amounts.
+async function fetchPayments(ids: number[]): Promise<Map<number, PaymentInfo>> {
+  const out = new Map<number, PaymentInfo>();
+  const unique = [...new Set(ids)];
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    const query = (cols: string) => supabase.from('reservation').select(cols).in('id', chunk);
+    let res = await query(PAY_COLUMNS_FULL);
+    // Older database without the upgrade/voucher columns.
+    if (res.error?.code === '42703') res = await query(PAY_COLUMNS_BASE);
+    if (res.error) {
+      console.log('[detection-logs] could not load payments:', res.error.message);
+      continue;
+    }
+    const rows = (res.data ?? []) as unknown as (PaymentRecord & { id: number })[];
+
+    // Walk-ins with no price on the reservation: use walkin_transactions.
+    const noPrice = rows.filter((r) => toNum(r.price) <= 0).map((r) => r.id);
+    const walkinPrice = new Map<number, number>();
+    if (noPrice.length) {
+      const { data: wt } = await supabase
+        .from('walkin_transactions')
+        .select('reservation_id, price')
+        .in('reservation_id', noPrice);
+      ((wt ?? []) as { reservation_id: number | null; price: number | null }[]).forEach((w) => {
+        if (w.reservation_id != null && toNum(w.price) > 0) walkinPrice.set(w.reservation_id, toNum(w.price));
+      });
+    }
+    rows.forEach((r) => out.set(r.id, paymentOf(r, walkinPrice.get(r.id))));
+  }
+  return out;
+}
 
 function fmtDate(d: Date) {
   return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
@@ -105,6 +199,7 @@ export default function DetectionLogsScreen(): React.ReactElement {
   const [filterOpen, setFilterOpen] = useState(false);
 
   const [logs, setLogs] = useState<BayLog[]>([]);
+  const [payments, setPayments] = useState<Map<number, PaymentInfo>>(() => new Map());
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -167,8 +262,11 @@ export default function DetectionLogsScreen(): React.ReactElement {
           : e.message
       );
     } else {
+      const rows = (data ?? []) as unknown as BayLog[];
+      const pay = await fetchPayments(rows.map((l) => l.reservation_id).filter((id): id is number => id != null));
       setError(null);
-      setLogs((data ?? []) as unknown as BayLog[]);
+      setPayments(pay);
+      setLogs(rows);
     }
     setLoading(false);
     setRefreshing(false);
@@ -187,6 +285,12 @@ export default function DetectionLogsScreen(): React.ReactElement {
     const channel = supabase
       .channel('admin-detection-logs')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bay_logs' }, () => fetchLogs())
+      // a payment marked paid / an upgrade collected shows up right away
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'reservation', filter: `shop_id=eq.${shopId}` },
+        () => fetchLogs()
+      )
       .subscribe();
     const poll = setInterval(fetchLogs, 15000);
     return () => {
@@ -210,8 +314,15 @@ export default function DetectionLogsScreen(): React.ReactElement {
   const summary = useMemo(() => {
     const reserved = logs.filter((l) => l.match_status === 'Reserved').length;
     const inside = logs.filter((l) => l.status === 'ENTRY').length;
-    return { total: logs.length, reserved, walkin: logs.length - reserved, inside };
-  }, [logs]);
+    // one reservation can have more than one log (car left and came back):
+    // count its payment once
+    let collected = 0;
+    new Set(logs.map((l) => l.reservation_id).filter((id): id is number => id != null)).forEach((id) => {
+      const p = payments.get(id);
+      if (p?.kind === 'paid') collected += p.amount;
+    });
+    return { total: logs.length, reserved, walkin: logs.length - reserved, inside, collected };
+  }, [logs, payments]);
 
   const rangeLabel =
     preset === 'today'
@@ -233,6 +344,7 @@ export default function DetectionLogsScreen(): React.ReactElement {
         ? fmtDuration(item.duration_seconds)
         : '—';
     const reserved = item.match_status === 'Reserved';
+    const pay: PaymentInfo | undefined = item.reservation_id != null ? payments.get(item.reservation_id) : undefined;
 
     return (
       <View style={styles.card}>
@@ -269,6 +381,11 @@ export default function DetectionLogsScreen(): React.ReactElement {
             <Text style={styles.timeLabel}>Duration</Text>
             <Text style={styles.timeValue}>{duration}</Text>
           </View>
+        </View>
+
+        <View style={styles.payRow}>
+          <Text style={styles.timeLabel}>Amount paid</Text>
+          <PaymentText pay={pay} />
         </View>
 
         <TouchableOpacity style={styles.detailsBtn} onPress={() => setSelected(item)}>
@@ -322,6 +439,9 @@ export default function DetectionLogsScreen(): React.ReactElement {
         <Text style={styles.summaryText}>
           {summary.total} vehicles · {summary.reserved} reserved · {summary.walkin} walk-in
           {summary.inside ? ` · ${summary.inside} in bay now` : ''}
+        </Text>
+        <Text style={styles.summaryText}>
+          Total paid: <Text style={styles.summaryStrong}>{fmtPeso(summary.collected)}</Text>
         </Text>
       </View>
 
@@ -389,6 +509,24 @@ export default function DetectionLogsScreen(): React.ReactElement {
       <DetailsModal key={selected?.id ?? 'none'} log={selected} now={now} onClose={() => setSelected(null)} />
     </View>
   );
+}
+
+function PaymentText({ pay }: { pay: PaymentInfo | undefined }) {
+  if (!pay || pay.kind === 'none') {
+    return <Text style={[styles.payValue, { color: '#9CA3AF' }]}>—</Text>;
+  }
+  if (pay.kind === 'paid') {
+    return (
+      <Text style={[styles.payValue, { color: GREEN }]} numberOfLines={1}>
+        {fmtPeso(pay.amount)}
+        {pay.method ? <Text style={styles.payMethod}>{` · ${pay.method}`}</Text> : null}
+      </Text>
+    );
+  }
+  if (pay.kind === 'unpaid') {
+    return <Text style={[styles.payValue, { color: RED }]}>Unpaid · {fmtPeso(pay.amount)}</Text>;
+  }
+  return <Text style={[styles.payValue, { color: '#6B7280' }]}>Cancelled</Text>;
 }
 
 // ---------------------------------------------------------------------------
@@ -590,16 +728,12 @@ function FilterModal(props: {
 // record): reserved customer & booking, or the walk-in's service & price.
 // ---------------------------------------------------------------------------
 
-type ReservationInfo = {
+type ReservationInfo = PaymentRecord & {
   id: number;
   customer_id: string | null;
   customer_name: string | null;
   vehicle_type: string | null;
   service_type: string | null;
-  price: number | null;
-  status: string | null;
-  payment_status: string | null;
-  payment_method: string | null;
   scheduled_at: string | null;
 };
 
@@ -651,7 +785,8 @@ function DetailsModal({ log, now, onClose }: { log: BayLog | null; now: number; 
   const left = log.exit_timestamp ? new Date(log.exit_timestamp) : null;
   const reserved = log.match_status === 'Reserved';
   const service = res?.service_type || walkinService;
-  const price = res?.price ?? walkinPrice;
+  const pay = paymentOf(res, walkinPrice);
+  const price = pay.kind === 'none' ? 0 : pay.price;
   const processed = !!service || log.transaction_id != null;
 
   return (
@@ -720,8 +855,35 @@ function DetailsModal({ log, now, onClose }: { log: BayLog | null; now: number; 
                 )}
                 <DetailRow label="Record #" value={String(log.reservation_id)} />
                 <DetailRow label="Service" value={service || 'Not yet processed by staff'} />
-                {price != null && Number(price) > 0 && (
-                  <DetailRow label="Price" value={`₱${Number(price).toLocaleString()}`} />
+                {price > 0 && <DetailRow label="Price" value={fmtPeso(price)} />}
+                <DetailRow
+                  label="Amount paid"
+                  value={
+                    pay.kind === 'paid'
+                      ? fmtPeso(pay.amount)
+                      : pay.kind === 'unpaid'
+                        ? `Unpaid (${fmtPeso(pay.amount)} due)`
+                        : pay.kind === 'cancelled'
+                          ? 'Cancelled — not counted'
+                          : '—'
+                  }
+                  color={pay.kind === 'paid' ? GREEN : pay.kind === 'unpaid' ? RED : undefined}
+                />
+                {pay.kind === 'paid' && pay.credit > 0 && (
+                  <>
+                    <DetailRow label="Paid with store credit" value={fmtPeso(pay.credit)} />
+                    <DetailRow
+                      label={`Paid via ${pay.method && pay.method !== 'Store Credit' ? pay.method : 'GCash'}`}
+                      value={fmtPeso(Math.max(0, pay.amount - pay.credit))}
+                    />
+                  </>
+                )}
+                {pay.kind === 'paid' && pay.pendingAddon > 0 && (
+                  <DetailRow
+                    label="Premium upgrade"
+                    value={`${fmtPeso(pay.pendingAddon)} not yet collected`}
+                    color={AMBER}
+                  />
                 )}
                 {res?.status && <DetailRow label="Status" value={res.status} />}
                 {res?.payment_status && (
@@ -777,6 +939,7 @@ const styles = StyleSheet.create({
   summaryRow: { paddingHorizontal: 16, paddingTop: 12 },
   rangeText: { fontSize: 13, fontWeight: '700', color: NAVY },
   summaryText: { fontSize: 12, color: '#6B7280', marginTop: 2 },
+  summaryStrong: { fontWeight: '700', color: GREEN },
 
   center: { alignItems: 'center', justifyContent: 'center', padding: 40, gap: 10 },
   errorText: { color: '#DC2626', textAlign: 'center', fontSize: 13 },
@@ -810,6 +973,15 @@ const styles = StyleSheet.create({
   timeCol: { flex: 1 },
   timeLabel: { fontSize: 11, color: '#9CA3AF' },
   timeValue: { fontSize: 14, fontWeight: '600', color: NAVY, marginTop: 2 },
+  payRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+    gap: 10,
+  },
+  payValue: { fontSize: 14, fontWeight: '700', flexShrink: 1, textAlign: 'right' },
+  payMethod: { fontSize: 12, fontWeight: '600', color: '#6B7280' },
   detailsBtn: {
     marginTop: 12,
     paddingTop: 10,

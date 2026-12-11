@@ -44,8 +44,17 @@ BAY_LOG_EXIT_SECONDS = float(os.getenv("BAY_LOG_EXIT_SECONDS", "5"))  # = camera
 # restart the 8 s entry dwell.
 BAY_LOG_GAP_TOLERANCE_SECONDS = float(os.getenv("BAY_LOG_GAP_TOLERANCE_SECONDS", "2"))
 TRACK_LOST_SECONDS = float(os.getenv("TRACK_LOST_SECONDS", "2"))
+# "Gone" needs this many CONSECUTIVE processed frames without the vehicle,
+# on top of the time limits above. A slow frame (YOLO warm-up, the loop
+# blocked while saving a walk-in) is a gap in time, not evidence the car left.
+MIN_MISSED_FRAMES = int(os.getenv("DETECTION_LOG_MIN_MISSED_FRAMES", "3"))
 TRACK_MIN_HITS = int(os.getenv("TRACK_MIN_HITS", "3"))  # ignore 1-2 frame flickers
 TRACK_IOU_MATCH = 0.2
+# Clock for the dwell/exit timers on a VIDEO FILE: "video" (default) = the
+# video's own time, so 8 s means 8 s of footage however fast it's processed;
+# "wall" = real time, for a live demo/simulation that should behave exactly
+# like the CCTV (run-cv-demo.ps1 sets it). Live CCTV always uses real time.
+LOG_CLOCK = os.getenv("DETECTION_LOG_CLOCK", "video").strip().lower()
 SYNC_EVERY_SECONDS = float(os.getenv("DETECTION_LOG_SYNC_SECONDS", "5"))
 TXN_BACKFILL_EVERY_SECONDS = 30
 SYNC_BATCH = 200
@@ -168,7 +177,7 @@ def _center_close(a, b):
 
 class _Track:
     __slots__ = ("tid", "box", "first", "last", "hits", "classes", "confs",
-                 "bays", "entered_bay", "logged", "shadow", "live_uid")
+                 "bays", "entered_bay", "logged", "shadow", "live_uid", "misses")
 
     def __init__(self, tid, box, t):
         self.tid = tid
@@ -182,6 +191,7 @@ class _Track:
         self.entered_bay = None
         self.logged = False
         self.shadow = 0      # frames where this box was part of another vehicle
+        self.misses = 0      # consecutive processed frames without this track
         self.live_uid = None
 
 
@@ -243,7 +253,7 @@ class DetectionLogger:
 
     def submit_frame(self, observations, video_ms=None):
         # observations: list of (x1, y1, x2, y2, class, conf, bay_or_None)
-        raw = time.time() if video_ms is None else video_ms / 1000.0
+        raw = time.time() if video_ms is None or LOG_CLOCK == "wall" else video_ms / 1000.0
         self._put(("frame", raw, observations))
 
     def note_bay_match(self, bay, reservation_id, match_status, vehicle_type):
@@ -337,6 +347,7 @@ class DetectionLogger:
             tr = self._tracks[best]
             tr.box = box
             tr.last = t
+            tr.misses = 0
             tr.hits += 1
             tr.classes[cls] = tr.classes.get(cls, 0) + 1
             tr.confs.append(conf)
@@ -379,19 +390,25 @@ class DetectionLogger:
             self._update_bay(bay, seen_in_bay.get(bay, []), t)
 
         # ---- 3. lost tracks -> one live_detections row ----------------
-        for tid in [tid for tid, tr in self._tracks.items() if t - tr.last > TRACK_LOST_SECONDS]:
+        for tid in unmatched:
+            self._tracks[tid].misses += 1
+        lost = [tid for tid, tr in self._tracks.items()
+                if tr.misses >= MIN_MISSED_FRAMES and t - tr.last > TRACK_LOST_SECONDS]
+        for tid in lost:
             self._finish_track(self._tracks.pop(tid))
 
     def _update_bay(self, bay, present, t):
         st = self._bays.setdefault(bay, {
             "since": None, "last": None, "confs": [], "classes": {}, "visit": None, "track": None,
+            "empty_n": 0,
         })
         visit = st["visit"]
 
         if present:
-            if st["since"] is None or (st["last"] is not None and t - st["last"] > BAY_LOG_GAP_TOLERANCE_SECONDS):
+            if st["since"] is None:
                 st["since"], st["confs"], st["classes"] = t, [], {}
             st["last"] = t
+            st["empty_n"] = 0
             for tr, conf in present:
                 st["confs"].append(conf)
                 for c, n in tr.classes.items():
@@ -412,6 +429,9 @@ class DetectionLogger:
             return
 
         # bay empty this frame
+        st["empty_n"] += 1
+        if st["empty_n"] < MIN_MISSED_FRAMES:
+            return
         if visit is not None:
             if t - visit["last_seen"] > BAY_LOG_EXIT_SECONDS:
                 self._close_visit(bay, st, visit["last_seen"])
@@ -456,7 +476,7 @@ class DetectionLogger:
             " version=version+1 WHERE local_uid=?",
             (STATUS_EXIT, _iso(self._wall(exit_t)), duration, _now_iso(), visit["uid"]),
         )
-        st.update(visit=None, since=None, last=None, confs=[], classes={}, track=None)
+        st.update(visit=None, since=None, last=None, confs=[], classes={}, track=None, empty_n=0)
         self._pending_match.pop(bay, None)
         print(f"[LOGS] EXIT  {bay} after {duration}s")
 

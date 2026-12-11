@@ -12,8 +12,10 @@ import {
 } from "lucide-react";
 import { Badge, PageHeader } from "@/components/dashboard/ui";
 import { Modal } from "@/components/account/ui";
-import { peso } from "@/lib/reports";
+import { collectedAmount, peso } from "@/lib/reports";
 import { createClient } from "@/lib/supabase/client";
+
+type SupabaseBrowser = ReturnType<typeof createClient>;
 
 // One row per vehicle the CCTV saw parked in a bay (>= 8 s): entry time, and
 // exit time once it left. Written by the Pi (backend/detection_logger.py)
@@ -51,6 +53,92 @@ const fmtDate = (iso: string) =>
 const fmtTime = (iso: string) =>
   new Date(iso).toLocaleTimeString("en-PH", { timeZone: TZ, hour: "numeric", minute: "2-digit" });
 const fmtDateTime = (iso: string) => `${fmtDate(iso)} ${fmtTime(iso)}`;
+
+// Payment of the car in a log, read from its reservation (reserved customer
+// or walk-in -- both live in `reservation`). Same rule as the earnings
+// reports: money counts only when PAID and not cancelled, and a Premium
+// upgrade not yet collected is not counted (collectedAmount).
+interface PaymentRecord {
+  price: number | string | null;
+  status?: string | null;
+  payment_status?: string | null;
+  payment_method?: string | null;
+  addon_amount?: number | string | null;
+  addon_paid_at?: string | null;
+  voucher_applied?: number | string | null;
+}
+
+type PaymentInfo =
+  | { kind: "paid"; amount: number; method: string | null; credit: number; pendingAddon: number; price: number }
+  | { kind: "unpaid"; amount: number; price: number }
+  | { kind: "cancelled"; price: number }
+  | { kind: "none" };
+
+const PAY_COLUMNS_FULL = "id, price, status, payment_status, payment_method, addon_amount, addon_paid_at, voucher_applied";
+const PAY_COLUMNS_BASE = "id, price, status, payment_status, payment_method";
+
+const toNum = (v: unknown) => {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function paymentOf(r: PaymentRecord | null | undefined, walkinPrice?: number | string | null): PaymentInfo {
+  if (!r) return { kind: "none" };
+  const price = toNum(r.price) > 0 ? toNum(r.price) : toNum(walkinPrice);
+  const status = (r.status ?? "").toLowerCase();
+  if (status === "cancelled" || status === "voided") return { kind: "cancelled", price };
+  if ((r.payment_status ?? "").toLowerCase() === "paid") {
+    const addon = toNum(r.addon_amount);
+    return {
+      kind: "paid",
+      amount: collectedAmount({ price, addon_amount: r.addon_amount, addon_paid_at: r.addon_paid_at }),
+      method: r.payment_method ?? null,
+      credit: Math.min(toNum(r.voucher_applied), price),
+      pendingAddon: addon > 0 && !r.addon_paid_at ? addon : 0,
+      price,
+    };
+  }
+  if (price > 0) return { kind: "unpaid", amount: price, price };
+  return { kind: "none" };
+}
+
+const payText = (p: PaymentInfo | undefined) =>
+  !p || p.kind === "none"
+    ? "—"
+    : p.kind === "paid"
+      ? `${peso(p.amount)}${p.method ? ` · ${p.method}` : ""}`
+      : p.kind === "unpaid"
+        ? `Unpaid · ${peso(p.amount)}`
+        : "Cancelled";
+
+// Payments for many logs at once (200 ids per request). On an error those
+// rows just show "—"; the log list itself still loads.
+async function fetchPayments(supabase: SupabaseBrowser, ids: number[]): Promise<Map<number, PaymentInfo>> {
+  const out = new Map<number, PaymentInfo>();
+  const unique = [...new Set(ids)];
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    const query = (cols: string) => supabase.from("reservation").select(cols).in("id", chunk);
+    let res = await query(PAY_COLUMNS_FULL);
+    if (res.error?.code === "42703") res = await query(PAY_COLUMNS_BASE); // older DB
+    if (res.error) continue;
+    const rows = (res.data ?? []) as unknown as (PaymentRecord & { id: number })[];
+
+    const noPrice = rows.filter((r) => toNum(r.price) <= 0).map((r) => r.id);
+    const walkinPrice = new Map<number, number>();
+    if (noPrice.length) {
+      const { data: wt } = await supabase
+        .from("walkin_transactions")
+        .select("reservation_id, price")
+        .in("reservation_id", noPrice);
+      ((wt ?? []) as { reservation_id: number | null; price: number | null }[]).forEach((w) => {
+        if (w.reservation_id != null && toNum(w.price) > 0) walkinPrice.set(w.reservation_id, toNum(w.price));
+      });
+    }
+    rows.forEach((r) => out.set(r.id, paymentOf(r, walkinPrice.get(r.id))));
+  }
+  return out;
+}
 
 function fmtDuration(totalSeconds: number) {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -93,6 +181,7 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("LIVE");
 
   const [logs, setLogs] = useState<BayLog[]>([]);
+  const [payments, setPayments] = useState<Map<number, PaymentInfo>>(() => new Map());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -130,8 +219,14 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
           : e.message
       );
     } else {
+      const rows = (data ?? []) as unknown as BayLog[];
+      const pay = await fetchPayments(
+        supabase,
+        rows.map((l) => l.reservation_id).filter((id): id is number => id != null)
+      );
       setError(null);
-      setLogs((data ?? []) as unknown as BayLog[]);
+      setPayments(pay);
+      setLogs(rows);
     }
     setLoading(false);
   }, [shopId, range, matchFilter, statusFilter, bayFilter, sourceFilter]);
@@ -149,13 +244,19 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
     const channel = supabase
       .channel("web-detection-logs")
       .on("postgres_changes", { event: "*", schema: "public", table: "bay_logs" }, () => fetchLogs())
+      // a payment marked paid / an upgrade collected shows up right away
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "reservation", filter: `shop_id=eq.${shopId}` },
+        () => fetchLogs()
+      )
       .subscribe();
     const poll = setInterval(fetchLogs, 15_000);
     return () => {
       clearInterval(poll);
       supabase.removeChannel(channel);
     };
-  }, [fetchLogs]);
+  }, [fetchLogs, shopId]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 30_000);
@@ -171,8 +272,17 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
   const summary = useMemo(() => {
     const reserved = logs.filter((l) => l.match_status === "Reserved").length;
     const inside = logs.filter((l) => l.status === "ENTRY").length;
-    return { total: logs.length, reserved, walkin: logs.length - reserved, inside };
-  }, [logs]);
+    // one reservation can have several logs (car left and came back):
+    // count its payment once
+    let collected = 0;
+    new Set(logs.map((l) => l.reservation_id).filter((id): id is number => id != null)).forEach((id) => {
+      const p = payments.get(id);
+      if (p?.kind === "paid") collected += p.amount;
+    });
+    return { total: logs.length, reserved, walkin: logs.length - reserved, inside, collected };
+  }, [logs, payments]);
+
+  const payOf = (l: BayLog) => (l.reservation_id != null ? payments.get(l.reservation_id) : undefined);
 
   const durationOf = (l: BayLog) =>
     l.status === "ENTRY"
@@ -182,7 +292,7 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
         : "—";
 
   const exportCsv = () => {
-    const head = ["Date", "Entry", "Exit", "Duration", "Bay", "Vehicle", "Customer", "Status", "Confidence", "Source", "Record #", "Transaction #"];
+    const head = ["Date", "Entry", "Exit", "Duration", "Bay", "Vehicle", "Customer", "Status", "Amount paid", "Payment", "Confidence", "Source", "Record #", "Transaction #"];
     const esc = (v: string | number | null) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const lines = logs.map((l) =>
       [
@@ -194,6 +304,16 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
         l.vehicle_type,
         l.match_status,
         l.status,
+        (() => {
+          const p = payOf(l);
+          return p?.kind === "paid" ? p.amount : "";
+        })(),
+        (() => {
+          const p = payOf(l);
+          if (!p || p.kind === "none") return "";
+          if (p.kind === "paid") return `Paid${p.method ? ` (${p.method})` : ""}`;
+          return p.kind === "unpaid" ? `Unpaid (${p.amount} due)` : "Cancelled";
+        })(),
         l.confidence != null ? `${Math.round(l.confidence * 100)}%` : "",
         l.source,
         l.reservation_id,
@@ -328,6 +448,7 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
         <Badge tone="brand">{summary.reserved} reserved</Badge>
         <Badge tone="warning">{summary.walkin} walk-in</Badge>
         {summary.inside > 0 && <Badge tone="success">{summary.inside} in a bay now</Badge>}
+        <Badge tone="success">Total paid: {peso(summary.collected)}</Badge>
       </div>
 
       {/* list */}
@@ -344,7 +465,7 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
         </div>
       ) : (
         <div className="mt-5 overflow-x-auto rounded-2xl border border-ink-100 bg-white">
-          <table className="w-full min-w-[760px] text-left text-sm">
+          <table className="w-full min-w-[880px] text-left text-sm">
             <thead className="border-b border-ink-100 bg-ink-50/60 text-xs uppercase tracking-wide text-ink-500">
               <tr>
                 <th className="px-5 py-3 font-semibold">Date</th>
@@ -354,6 +475,7 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
                 <th className="px-3 py-3 font-semibold">Bay</th>
                 <th className="px-3 py-3 font-semibold">Vehicle</th>
                 <th className="px-3 py-3 font-semibold">Customer</th>
+                <th className="px-3 py-3 font-semibold">Amount paid</th>
                 <th className="px-5 py-3" />
               </tr>
             </thead>
@@ -376,6 +498,17 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
                     <Badge tone={l.match_status === "Reserved" ? "brand" : "warning"}>
                       {l.match_status === "Reserved" ? "Reserved" : "Walk-in"}
                     </Badge>
+                  </td>
+                  <td
+                    className={`whitespace-nowrap px-3 py-3.5 font-semibold ${
+                      payOf(l)?.kind === "paid"
+                        ? "text-emerald-600"
+                        : payOf(l)?.kind === "unpaid"
+                          ? "text-red-600"
+                          : "text-ink-400"
+                    }`}
+                  >
+                    {payText(payOf(l))}
                   </td>
                   <td className="whitespace-nowrap px-5 py-3.5 text-right">
                     <button
@@ -409,13 +542,9 @@ export function DetectionLogsView({ shopId, shopName }: { shopId: number; shopNa
 // official record): reserved customer & booking, or the walk-in's service.
 // ---------------------------------------------------------------------------
 
-interface ReservationInfo {
+interface ReservationInfo extends PaymentRecord {
   customer_name: string | null;
   service_type: string | null;
-  price: number | null;
-  status: string | null;
-  payment_status: string | null;
-  payment_method: string | null;
   scheduled_at: string | null;
 }
 
@@ -462,7 +591,8 @@ function DetailsModal({ log, now, onClose }: { log: BayLog | null; now: number; 
   if (!log) return null;
   const reserved = log.match_status === "Reserved";
   const service = res?.service_type || walkin?.service_type;
-  const price = res?.price ?? walkin?.price;
+  const pay = paymentOf(res, walkin?.price);
+  const price = pay.kind === "none" ? 0 : pay.price;
   const duration =
     log.status === "ENTRY"
       ? fmtDuration((now - new Date(log.timestamp).getTime()) / 1000)
@@ -519,7 +649,32 @@ function DetailsModal({ log, now, onClose }: { log: BayLog | null; now: number; 
             {reserved && res?.scheduled_at && <Row label="Booked for" value={fmtDateTime(res.scheduled_at)} />}
             <Row label="Record #" value={log.reservation_id} />
             <Row label="Service" value={service || "Not yet processed by staff"} tone={service ? undefined : "text-ink-400"} />
-            {price != null && Number(price) > 0 && <Row label="Price" value={peso(Number(price))} />}
+            {price > 0 && <Row label="Price" value={peso(price)} />}
+            <Row
+              label="Amount paid"
+              value={
+                pay.kind === "paid"
+                  ? peso(pay.amount)
+                  : pay.kind === "unpaid"
+                    ? `Unpaid (${peso(pay.amount)} due)`
+                    : pay.kind === "cancelled"
+                      ? "Cancelled — not counted"
+                      : "—"
+              }
+              tone={pay.kind === "paid" ? "text-emerald-600" : pay.kind === "unpaid" ? "text-red-600" : undefined}
+            />
+            {pay.kind === "paid" && pay.credit > 0 && (
+              <>
+                <Row label="Paid with store credit" value={peso(pay.credit)} />
+                <Row
+                  label={`Paid via ${pay.method && pay.method !== "Store Credit" ? pay.method : "GCash"}`}
+                  value={peso(Math.max(0, pay.amount - pay.credit))}
+                />
+              </>
+            )}
+            {pay.kind === "paid" && pay.pendingAddon > 0 && (
+              <Row label="Premium upgrade" value={`${peso(pay.pendingAddon)} not yet collected`} tone="text-amber-600" />
+            )}
             {res?.status && <Row label="Status" value={res.status === "Voided" ? "Cancelled" : res.status} />}
             {res?.payment_status && (
               <Row
