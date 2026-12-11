@@ -2095,6 +2095,54 @@ def _open_capture():
 
 
 # ============================================================
+# DETECTION LOGS (add-on -- see detection_logger.py)
+# ============================================================
+# Only READS what the loop below already computed and hands it to a
+# background thread. Any failure here is swallowed: logging can never stop
+# or slow down detection.
+
+try:
+    import detection_logger as _dlog_mod
+except Exception as _e:
+    _dlog_mod = None
+    print(f"[LOGS] detection_logger unavailable, logs OFF: {_e}")
+
+_dlog = None
+_dlog_err_printed = False
+
+
+def _dlog_start():
+    global _dlog
+    if _dlog_mod is None or _dlog is not None:
+        return
+    try:
+        source = os.getenv("DETECTION_LOG_SOURCE") or (
+            _dlog_mod.SOURCE_LIVE if VIDEO_SOURCE_IS_LIVE else _dlog_mod.SOURCE_TEST
+        )
+        _dlog = _dlog_mod.get_logger(
+            source=source,
+            shop_id=SHOP_ID,
+            type_map=COCO_CLASS_FALLBACK,
+            supabase_url=SUPABASE_URL,
+            supabase_key=SUPABASE_KEY,
+        )
+    except Exception as e:
+        print(f"[LOGS] Could not start detection logs: {e}")
+
+
+def _dlog_call(name, *args):
+    global _dlog_err_printed
+    if _dlog is None:
+        return
+    try:
+        getattr(_dlog, name)(*args)
+    except Exception as e:
+        if not _dlog_err_printed:
+            _dlog_err_printed = True
+            print(f"[LOGS] {name} failed (ignored): {e}")
+
+
+# ============================================================
 # CORE DETECTION LOOP (yields raw JPEG bytes, no MJPEG framing)
 # ============================================================
 
@@ -2188,6 +2236,8 @@ def _run_detection_loop():
     )
 
     camera_initialized = True
+
+    _dlog_start()
 
     push_cv_heartbeat()
     last_heartbeat = time.time()
@@ -2554,6 +2604,8 @@ def _run_detection_loop():
                 in BAY_POLYGONS_NORM
             }
 
+            _log_obs = []
+
 
             for vehicle in vehicles:
 
@@ -2681,6 +2733,10 @@ def _run_detection_loop():
                     vx1,
                     vy1,
                     box_color
+                )
+
+                _log_obs.append(
+                    (vx1, vy1, vx2, vy2, vehicle_class, vehicle_conf, matched_bay)
                 )
 
                 # ---------------------------------------------
@@ -2853,6 +2909,10 @@ def _run_detection_loop():
                                 )
                             )
 
+                        _log_match = (
+                            "Walk-in" if reservation_id is None else "Reserved"
+                        )
+
                         # 2) No QR presented -> ALWAYS a walk-in. CV keeps a
                         #    baseline awareness of pending reservations, but
                         #    it only LOGS an overlap for staff to check --
@@ -2882,6 +2942,14 @@ def _run_detection_loop():
                             "reservation_id"
                         ] = reservation_id
 
+                        _dlog_call(
+                            "note_bay_match",
+                            matched_bay,
+                            reservation_id,
+                            _log_match,
+                            specific_type
+                        )
+
                         # -----------------------------------------
                         # PUSH LIVE STATUS
                         # -----------------------------------------
@@ -2900,6 +2968,14 @@ def _run_detection_loop():
                 bay[
                     "last_seen"
                 ] = time.time()
+
+            if run_detection_this_frame:
+                _dlog_call(
+                    "submit_frame",
+                    _log_obs,
+                    None if VIDEO_SOURCE_IS_LIVE
+                    else cap.get(cv2.CAP_PROP_POS_MSEC)
+                )
 
             # =================================================
             # UPDATE BAY STATES
@@ -3234,6 +3310,8 @@ def _run_detection_loop():
         print(
             "[CAMERA] Cleaning up..."
         )
+
+        _dlog_call("flush")
 
         clear_cv_heartbeat()
 

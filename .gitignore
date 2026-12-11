@@ -57,3 +57,8 @@ i-carwash-system-*.json
 
 # CV demo session marker (backend/run-cv-demo.ps1)
 backend/.cv_demo_session.json
+
+# Detection logs (local SQLite on the Pi) and test-mode runs
+backend/detection_logs.db*
+backend/test_runs/
+backend/incoming/

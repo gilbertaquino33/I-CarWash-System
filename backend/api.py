@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from typing import Optional
+
+from fastapi.responses import Response, StreamingResponse
 
 from camera import generate_frames
 
@@ -88,4 +90,62 @@ def video():
     return StreamingResponse(
         generate_frames(),
         media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+# ------------------------------------------------------------------
+# Detection logs (new, read-only). Read from the Pi's local SQLite, so they
+# work even while the internet is down. Nothing here deletes anything.
+# ------------------------------------------------------------------
+
+def _logs_response(table, filters, date_from, date_to, default_days, limit, fmt):
+    import detection_logger as dl
+
+    rows = dl.query_logs(table, filters, date_from, date_to, default_days, limit)
+    if fmt == "csv":
+        return Response(
+            dl.rows_to_csv(rows),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{table}.csv"'},
+        )
+    return {"count": len(rows), "rows": rows}
+
+
+@app.get("/logs/bay")
+def logs_bay(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    vehicle_type: Optional[str] = None,
+    bay: Optional[str] = None,
+    status: Optional[str] = None,
+    source: Optional[str] = None,
+    match_status: Optional[str] = None,
+    limit: int = Query(1000, ge=1, le=20000),
+    format: str = Query("json", pattern="^(json|csv)$"),
+):
+    # e.g. /logs/bay?date_from=2026-12-01&date_to=2026-12-11&bay=Bay 1&format=csv
+    return _logs_response(
+        "bay_logs",
+        {"vehicle_type": vehicle_type, "bay": bay, "status": status,
+         "source": source, "match_status": match_status},
+        date_from, date_to, None, limit, format,
+    )
+
+
+@app.get("/logs/live")
+def logs_live(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    vehicle_type: Optional[str] = None,
+    result: Optional[str] = None,
+    source: Optional[str] = None,
+    limit: int = Query(1000, ge=1, le=20000),
+    format: str = Query("json", pattern="^(json|csv)$"),
+):
+    # No date filter -> last 7 days. Older rows are kept; ask for them with
+    # date_from / date_to.
+    return _logs_response(
+        "live_detections",
+        {"vehicle_type": vehicle_type, "result": result, "source": source},
+        date_from, date_to, 7, limit, format,
     )

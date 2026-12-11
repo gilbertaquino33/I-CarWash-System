@@ -260,6 +260,13 @@ const ADMIN_CATEGORIES = [
   },
 
   {
+    icon: 'list-outline',
+    label: 'Detection Logs',
+    route: 'admin/detection-logs',
+    color: '#0EA5E9',
+  },
+
+  {
     icon: 'business-outline',
     label: 'Shop Setup',
     route: 'admin/shop-setup',

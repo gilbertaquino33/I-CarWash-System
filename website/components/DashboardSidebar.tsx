@@ -13,6 +13,7 @@ import {
   LogOut,
   type LucideIcon,
   Menu,
+  ScanLine,
   Star,
   UserRound,
   Users,
@@ -58,6 +59,7 @@ export function DashboardSidebar({
           { href: "/dashboard/attendance", label: "Attendance", icon: Clock },
           { href: "/dashboard/reviews", label: "Reviews", icon: Star },
           { href: "/dashboard/live-video", label: "Live Video", icon: Video },
+          { href: "/dashboard/detection-logs", label: "Detection Logs", icon: ScanLine },
         ]
       : []),
     { href: "/dashboard/profile", label: "My Account", icon: UserRound },
